@@ -13,7 +13,7 @@ test:
 vet:
 	go vet ./...
 
-# Run locally. Set config via the environment (see examples/.env.example); --dry-run previews.
+# Run locally. Set config via the environment (see examples/.env.example).
 run: build
 	./$(BIN)
 

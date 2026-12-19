@@ -18,7 +18,7 @@ On each cycle, the agent:
 
 2. **Checks the release notes (when `UPDATE_MODE=ai`).** An AI classifier (fine-tuned decision model, Python sidecar) reads the release notes and checks for required operator actions, such as a new environment variable, config change, or manual migration step; a deterministic rule backs it for the clear-cut must-act signals. If operator action is required, or classification fails, the agent alerts instead of updating. With `UPDATE_MODE=always` the agent skips this check and applies every consensus version.
 
-3. **Applies the update.** If the release can be updated automatically and the current time is within the configured rollout window, the agent pulls the target images and recreates the containers through the Docker API while keeping the existing container configuration. If an update fails, the cycle stops and the operator is notified through Slack. There is no automatic rollback.
+3. **Applies the update.** If the release can be updated automatically and the current time is within the configured rollout window, the agent pulls the target images and recreates the containers through the Docker API while keeping the existing container configuration. If an update fails, the operator is notified through Slack. There is no automatic rollback; a health watch keeps alerting on containers that stay down until they recover.
 
 ```text
 one cycle
@@ -33,7 +33,7 @@ The agent auto-discovers which Canton/Splice containers are running on the host 
 
 | Group | Components |
 | --- | --- |
-| core | `canton-participant`, `validator-app`, `wallet-web-ui`, `ans-web-ui` |
+| Splice | `canton-participant`, `validator-app`, `wallet-web-ui`, `ans-web-ui` |
 | wallet-gateway | `wallet-gateway` |
 | portfolio | `splice-portfolio` |
 
@@ -72,21 +72,17 @@ No configuration is required: the agent auto-detects its seed scan URL from the 
 
 The agent needs access to the Docker daemon. You can mount the Docker socket directly, although a socket proxy with a minimal allowlist is preferable in production. The image runs as nonroot and cannot read a raw mounted socket, so the example sets `user: "0:0"`; a socket proxy lets you keep the agent nonroot.
 
-Before enabling real updates, you can run the agent with `--dry-run` first:
-
-```sh
-docker compose run --rm agent --dry-run
-```
-
 ### 3. Done
 
 The agent polls the SVs, seeds a local `:auto` tag from each currently running container on its first cycle, and from that point on applies eligible updates automatically. When it recreates a container it always sets the image reference to `:auto`, so any future `docker compose up -d` stays aligned with whatever version the agent last applied.
 
-Slack notifications are sent for failed updates, classifier alerts, and successful updates when `SLACK_WEBHOOK_URL` is configured.
+Slack notifications are sent for failed updates, containers that stay down, classifier alerts, and successful updates when `SLACK_WEBHOOK_URL` is configured.
+
+> `UPDATE_MODE=ai` is recommended in production: the default `always` applies releases that need operator action without reading their notes.
 
 ### Approve from Slack
 
-When a release is classified as needing a human review, the agent alerts instead of applying automatically. Set `SLACK_APP_TOKEN` to attach an **Approve** button to that alert: clicking it applies the flagged version (bypassing the classifier and the rollout window). This uses Slack Socket Mode, so no inbound port is exposed. If no one approves within 48 hours, the agent applies the release on the next cycle whose time falls within the rollout window (unlike the button, the 48-hour fallback still respects `ROLLOUT_WINDOW`). Without `SLACK_APP_TOKEN`, the alert is informational only.
+When a release is classified as needing a human review, the agent alerts instead of applying automatically. Set `SLACK_APP_TOKEN` to attach an **Approve** button to that alert: clicking it applies the flagged version (bypassing the classifier and the rollout window). This uses Slack Socket Mode, so no inbound port is exposed. If no one approves within 48 hours, the agent applies the release on the next cycle whose time falls within the rollout window (unlike the button, the 48-hour fallback still respects `ROLLOUT_WINDOW`). Without `SLACK_APP_TOKEN`, the alert is informational only. You can also approve from the host with `docker exec splice-updater /validator-update-agent apply <version>`.
 
 On `SIGINT` or `SIGTERM`, the agent finishes the current cycle and then exits.
 
@@ -101,17 +97,17 @@ Configuration is provided through environment variables. None are required — e
 | `SLACK_APP_TOKEN` | — | Slack App-Level Token (`xapp-…`, scope `connections:write`). Enables Socket Mode so alert notifications carry an **Approve** button; no inbound port required. Empty means notifications only. |
 | `ROLLOUT_WINDOW` | — | Daily update window in `HH:MM-HH:MM` format, interpreted in `ROLLOUT_WINDOW_TZ`. Empty means updates can run at any time. Windows may cross midnight. |
 | `ROLLOUT_WINDOW_TZ` | `UTC` | IANA timezone for `ROLLOUT_WINDOW` (e.g. `America/New_York`). Independent of the container's clock, so set it to your local zone to avoid reading the window in UTC by mistake. The resolved window is logged at startup. |
-| `POLL_INTERVAL` | `5m` | Poll interval as a Go duration (`5m`, `10m`, `1h`). Minimum 5m; shorter values are clamped unless running with `--dry-run`. |
+| `POLL_INTERVAL` | `5m` | Poll interval as a Go duration (`5m`, `10m`, `1h`). Minimum 5m; shorter values are clamped. |
+| `HEALTH_WATCH_INTERVAL` | `1m` | How often to re-check managed containers and re-alert on ones that stay down. `0` disables it. |
+| `STATE_FILE` | `/var/lib/splice-updater/verified.json` | Cache of confirmed versions, so a restart does not re-alert. Mount a volume here (the shipped `compose.yaml` does). `0` keeps it in memory. |
 
 `-mode=docker|kubernetes` selects the rollout engine. By default, the agent auto-detects the mode.
 
 Only Docker is currently implemented. Selecting `kubernetes` returns an error instead of falling back to Docker.
 
-`--dry-run` logs intended actions without changing containers. Useful before first deployment.
+## Components outside SV consensus
 
-## Non-core components
-
-SV consensus governs the core four components. The remaining components are resolved from their own sources:
+SV consensus governs the four Splice components. The remaining components are resolved from their own sources:
 
 - **wallet-gateway** and **portfolio** (`splice-portfolio`) — version taken from their registry's latest tag.
 

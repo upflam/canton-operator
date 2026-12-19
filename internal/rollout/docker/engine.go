@@ -21,24 +21,49 @@ type dockerClient interface {
 	PullAndRetag(repo, ver, digest string) error
 	Recreate(cont dockerx.Container, image string) (string, error)
 	WaitHealthy(containerID string, timeout time.Duration) error
+	Statuses(managed map[string]bool) ([]dockerx.Status, error)
 }
 
 type Engine struct {
 	client dockerClient
 	// mu guards verifiedAt: the poll loop and Slack approvals can run concurrently.
 	mu         sync.Mutex
-	verifiedAt map[string]string // container name → last pull-confirmed version
+	verifiedAt map[string]verified // container name → last confirmed version and image
+
+	statePath string     // verifiedAt is persisted here; "" disables persistence
+	saveMu    sync.Mutex // serializes writes to statePath
 }
 
-func New() (*Engine, error) {
+// New connects to the Docker daemon; an empty statePath keeps the cache in memory.
+func New(statePath string) (*Engine, error) {
 	c, err := dockerx.New()
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{client: c, verifiedAt: map[string]string{}}, nil
+	return &Engine{client: c, verifiedAt: loadVerified(statePath), statePath: statePath}, nil
 }
 
 func (e *Engine) Kind() string { return "docker" }
+
+func (e *Engine) Statuses(components map[string]bool) ([]rollout.ContainerStatus, error) {
+	ss, err := e.client.Statuses(components)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]rollout.ContainerStatus, 0, len(ss))
+	for _, s := range ss {
+		out = append(out, rollout.ContainerStatus{
+			ID:           s.ID,
+			Name:         s.Name,
+			Component:    s.Component,
+			Healthy:      s.Healthy,
+			Stopped:      s.Stopped,
+			Detail:       s.Detail,
+			RestartCount: s.RestartCount,
+		})
+	}
+	return out, nil
+}
 
 func (e *Engine) FindContainerEnv(key string) (string, bool) {
 	return e.client.FindContainerEnv(key)
@@ -62,6 +87,7 @@ func (e *Engine) Managed(components map[string]bool) ([]rollout.Workload, error)
 		out = append(out, rollout.Workload{
 			Name:      c.Name,
 			Component: dockerx.ShortImageName(c.Image),
+			Stack:     c.Project,
 			Handle:    c,
 		})
 	}
@@ -79,13 +105,19 @@ func (e *Engine) NeedsUpdate(w rollout.Workload, t rollout.Target) (bool, error)
 		// Compare per-container: the shared :auto tag may already have moved.
 		targetID := e.client.ImageID(targetRef)
 		upToDate := targetID != "" && c.RunningImageID == targetID
+		// Record every verdict so the tag-absent fallback below still holds.
+		if upToDate {
+			e.setVerified(c.Name, verified{Version: t.Version, ImageID: targetID})
+		} else {
+			e.clearVerified(c.Name)
+		}
 		return !upToDate, nil
 	}
-	// :version tag absent locally; trust the cache if Apply previously confirmed it.
+	// Tag gone: trust the cache only if the container still runs the confirmed image.
 	e.mu.Lock()
-	verified := e.verifiedAt[c.Name]
+	v := e.verifiedAt[c.Name]
 	e.mu.Unlock()
-	return verified != t.Version, nil
+	return v.Version != t.Version || v.ImageID == "" || v.ImageID != c.RunningImageID, nil
 }
 
 func (e *Engine) Apply(w rollout.Workload, t rollout.Target) (bool, error) {
@@ -101,12 +133,11 @@ func (e *Engine) Apply(w rollout.Workload, t rollout.Target) (bool, error) {
 		return false, err
 	}
 
-	e.mu.Lock()
-	e.verifiedAt[c.Name] = t.Version
-	e.mu.Unlock()
+	targetID := e.client.ImageID(targetRef)
 
 	// Already running the target content (tag was just missing locally).
-	if runningID != "" && runningID == e.client.ImageID(targetRef) {
+	if runningID != "" && runningID == targetID {
+		e.setVerified(c.Name, verified{Version: t.Version, ImageID: targetID})
 		return false, nil
 	}
 
@@ -114,5 +145,52 @@ func (e *Engine) Apply(w rollout.Workload, t rollout.Target) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// Record before WaitHealthy; an unhealthy container is the health watch's job.
+	e.setVerified(c.Name, verified{Version: t.Version, ImageID: targetID})
 	return true, e.client.WaitHealthy(newID, 2*time.Minute)
+}
+
+func (e *Engine) setVerified(name string, v verified) {
+	e.mu.Lock()
+	if e.verifiedAt[name] == v {
+		e.mu.Unlock()
+		return
+	}
+	e.verifiedAt[name] = v
+	snapshot := e.snapshotLocked()
+	e.mu.Unlock()
+	e.persist(snapshot)
+}
+
+// clearVerified drops a stale confirmation once the container leaves the target.
+func (e *Engine) clearVerified(name string) {
+	e.mu.Lock()
+	if _, ok := e.verifiedAt[name]; !ok {
+		e.mu.Unlock()
+		return
+	}
+	delete(e.verifiedAt, name)
+	snapshot := e.snapshotLocked()
+	e.mu.Unlock()
+	e.persist(snapshot)
+}
+
+func (e *Engine) snapshotLocked() map[string]verified {
+	out := make(map[string]verified, len(e.verifiedAt))
+	for k, v := range e.verifiedAt {
+		out[k] = v
+	}
+	return out
+}
+
+func (e *Engine) persist(snapshot map[string]verified) {
+	if e.statePath == "" {
+		return
+	}
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
+	if err := saveVerified(e.statePath, snapshot); err != nil {
+		slog.Warn("persist confirmed-version cache failed",
+			slog.String("path", e.statePath), slog.Any("err", err))
+	}
 }

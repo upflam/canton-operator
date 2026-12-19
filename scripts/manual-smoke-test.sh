@@ -13,13 +13,13 @@
 #
 # Run step by step and watch the output:
 #   scripts/manual-smoke-test.sh up           # 1.  registry + image + container :auto=v1.10.1 + fake SV
-#   scripts/manual-smoke-test.sh dryrun        # 2.  observe only (seeds :auto, applies nothing)
-#   scripts/manual-smoke-test.sh run           # 3.  real update → v1.10.2
-#   scripts/manual-smoke-test.sh verify        # 4.  :auto moved, container on v1.10.2
-#   scripts/manual-smoke-test.sh idem          # 5.  run again → up-to-date, no recreate
-#   scripts/manual-smoke-test.sh noconsensus   # 6.  2 SVs disagree → do nothing
-#   scripts/manual-smoke-test.sh alert         # 7.  UPDATE_MODE=ai, classifier unreachable → Slack alert
-#   scripts/manual-smoke-test.sh apply         # 8.  CLI apply → force-apply v1.10.2
+#   scripts/manual-smoke-test.sh run           # 2.  update → v1.10.2
+#   scripts/manual-smoke-test.sh verify        # 3.  :auto moved, container on v1.10.2
+#   scripts/manual-smoke-test.sh idem          # 4.  run again → up-to-date, no recreate
+#   scripts/manual-smoke-test.sh noconsensus   # 5.  2 SVs disagree → do nothing
+#   scripts/manual-smoke-test.sh alert         # 6.  UPDATE_MODE=ai, classifier unreachable → Slack alert
+#   scripts/manual-smoke-test.sh apply         # 7.  CLI apply → force-apply v1.10.2
+#   scripts/manual-smoke-test.sh restart       # 8.  restart with the :version tag gone, no re-alert
 #   scripts/manual-smoke-test.sh down          # 9.  tear everything down
 #
 #   scripts/manual-smoke-test.sh all           # run 1-9 in sequence
@@ -122,22 +122,15 @@ YAML
 	note "SV scans: $(curl -s "http://localhost:${SV_PORT}/api/scan/v0/scans")"
 }
 
-step_dryrun() {
-	say "2. dry run — observe only, nothing changes"
-	AGENT_SECS=8 run_agent "$WORK/dry.log" --dry-run >/dev/null
-	grep -iE "consensus|updating|dry-run" "$WORK/dry.log" || true
-	note "expect: 'core: ${NEW_VER} — updating 1 container(s)' then '[dry-run] would pull, retag :auto, recreate'"
-}
-
 step_run() {
-	say "3. real run — pull ${NEW_VER}, retag :auto, recreate"
+	say "2. run — pull ${NEW_VER}, retag :auto, recreate"
 	run_agent "$WORK/run.log" >/dev/null
 	grep -iE "updating|updated|error|fail" "$WORK/run.log" || true
 	note "expect: 'validator-app updated to ${NEW_VER}'"
 }
 
 step_verify() {
-	say "4. verify — :auto moved, container runs ${NEW_VER}"
+	say "3. verify — :auto moved, container runs ${NEW_VER}"
 	local auto new cid
 	auto=$(docker image inspect "${IMG}:auto" --format '{{.Id}}')
 	new=$(docker image inspect "${IMG}:${NEW_VER}" --format '{{.Id}}')
@@ -149,14 +142,14 @@ step_verify() {
 }
 
 step_idem() {
-	say "5. idempotency — run again, should be up-to-date, no recreate"
+	say "4. idempotency — run again, should be up-to-date, no recreate"
 	AGENT_SECS=8 run_agent "$WORK/idem.log" >/dev/null
 	grep -iE "all containers at|updating" "$WORK/idem.log" || true
-	note "expect: 'core: all containers at ${NEW_VER}' — no 'updating'"
+	note "expect: 'Splice: all containers at ${NEW_VER}' — no 'updating'"
 }
 
 step_noconsensus() {
-	say "6. no consensus — 2 SVs disagree (below 2/3 threshold) → do nothing"
+	say "5. no consensus — 2 SVs disagree (below 2/3 threshold) → do nothing"
 	mkdir -p "$WORK/sv2"
 	printf '{ "deploymentInfo": { "sv": { "version": "v9.9.9" } } }\n' > "$WORK/sv2/info.json"
 	lsof -ti ":${SV2_PORT}" 2>/dev/null | xargs kill -9 2>/dev/null || true
@@ -171,7 +164,7 @@ step_noconsensus() {
 }
 
 step_alert() {
-	say "7. UPDATE_MODE=ai with an unreachable classifier → fail-safe Slack alert"
+	say "6. UPDATE_MODE=ai with an unreachable classifier → fail-safe Slack alert"
 	docker tag "${IMG}:${OLD_VER}" "${IMG}:auto"
 	docker compose -f "$WORK/compose.yaml" up -d --force-recreate >/dev/null  # back to ${OLD_VER} so an update is pending
 	lsof -ti ":${HOOK_PORT}" 2>/dev/null | xargs kill -9 2>/dev/null || true
@@ -196,12 +189,59 @@ PY
 }
 
 step_apply() {
-	say "8. CLI apply — force-apply ${NEW_VER} (bypasses classifier + rollout window)"
+	say "7. CLI apply — force-apply ${NEW_VER} (bypasses classifier + rollout window)"
 	docker tag "${IMG}:${OLD_VER}" "${IMG}:auto"
 	docker compose -f "$WORK/compose.yaml" up -d --force-recreate >/dev/null
 	note "running: ./agent apply ${NEW_VER}"
 	( cd "$WORK" && ./agent apply "$NEW_VER" ) && note "PASS — exit 0" || note "FAIL — non-zero exit"
 	step_verify
+}
+
+step_restart() {
+	say "8. restart: the persisted cache prevents a re-alert"
+
+	# Start at ${NEW_VER} with the :${NEW_VER} tag present.
+	docker tag "$WHOAMI_NEW" "${IMG}:${NEW_VER}" 2>/dev/null || true
+	docker tag "${IMG}:${NEW_VER}" "${IMG}:auto"
+	docker compose -f "$WORK/compose.yaml" up -d --force-recreate >/dev/null
+
+	# Checks grep the agent log; "[ALERT]" is logged whether or not Slack is configured.
+	export STATE_FILE="$WORK/verified.json"
+	export UPDATE_MODE=ai
+	export AI_CLASSIFIER_URL="http://127.0.0.1:1"   # unreachable, so anything pending alerts
+	rm -f "$STATE_FILE"
+
+	# Warm run: the container is current, so the version is written to STATE_FILE.
+	AGENT_SECS=10 run_agent "$WORK/restart_warm.log" >/dev/null
+	note "state file after warm run:"; sed 's/^/    /' "$STATE_FILE" 2>/dev/null; echo
+	grep -q "${NEW_VER}" "$STATE_FILE" 2>/dev/null && note "PASS: version persisted" || note "FAIL: nothing persisted"
+	grep -qE "\[ALERT\]" "$WORK/restart_warm.log" && note "FAIL: alerted while at target" || note "PASS: no alert while at target"
+
+	# Drop the :${NEW_VER} tag so NeedsUpdate has only the cache to go on.
+	docker rmi "${IMG}:${NEW_VER}" >/dev/null 2>&1 || true
+	note "tags left after removing :${NEW_VER}:"
+	docker image ls "${IMG}" --format '    {{.Repository}}:{{.Tag}}'
+
+	# Restart with the state file: must not alert.
+	AGENT_SECS=10 run_agent "$WORK/restart_persisted.log" >/dev/null
+	grep -iE "all containers at|updating|\[ALERT\]" "$WORK/restart_persisted.log" | sed 's/^/    /' || true
+	if grep -qE "\[ALERT\]" "$WORK/restart_persisted.log"; then
+		note "FAIL: re-alerted after restart"
+	else
+		note "PASS: no re-alert after restart"
+	fi
+
+	# Control: without the state file the same restart should alert.
+	rm -f "$STATE_FILE"
+	AGENT_SECS=10 run_agent "$WORK/restart_wiped.log" >/dev/null
+	grep -iE "updating|\[ALERT\]" "$WORK/restart_wiped.log" | sed 's/^/    /' || true
+	if grep -qE "\[ALERT\]" "$WORK/restart_wiped.log"; then
+		note "PASS: alerts once the state file is gone"
+	else
+		note "WARN: no alert with the state file gone, see restart_wiped.log"
+	fi
+
+	unset STATE_FILE UPDATE_MODE AI_CLASSIFIER_URL
 }
 
 step_down() {
@@ -219,17 +259,17 @@ step_down() {
 
 case "${1:-}" in
 	up)          step_up ;;
-	dryrun)      step_dryrun ;;
 	run)         step_run ;;
 	verify)      step_verify ;;
 	idem)        step_idem ;;
 	noconsensus) step_noconsensus ;;
 	alert)       step_alert ;;
 	apply)       step_apply ;;
+	restart)     step_restart ;;
 	down)        step_down ;;
 	all)
-		step_up; step_dryrun; step_run; step_verify; step_idem
-		step_noconsensus; step_alert; step_apply; step_down
+		step_up; step_run; step_verify; step_idem
+		step_noconsensus; step_alert; step_apply; step_restart; step_down
 		say "ALL DONE" ;;
 	*)
 		grep '^#' "$0" | sed 's/^# \{0,1\}//'

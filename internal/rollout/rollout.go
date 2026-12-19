@@ -5,7 +5,19 @@ package rollout
 type Workload struct {
 	Name      string
 	Component string // short image name, e.g. "canton-participant"
+	Stack     string // compose project; empty outside compose
 	Handle    any    // engine-private
+}
+
+// ContainerStatus is a health snapshot of a managed workload for the health-watch loop.
+type ContainerStatus struct {
+	ID           string
+	Name         string
+	Component    string
+	Healthy      bool
+	Stopped      bool   // stopped on purpose; neither healthy nor down
+	Detail       string // when not healthy: the reason (e.g. "restarting", "unhealthy")
+	RestartCount int
 }
 
 type Target struct {

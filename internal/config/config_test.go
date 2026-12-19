@@ -34,6 +34,27 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.UpdateMode != "always" {
 		t.Errorf("default update mode = %q, want always", cfg.UpdateMode)
 	}
+	if cfg.StatePath != "/var/lib/splice-updater/verified.json" {
+		t.Errorf("default state path = %q, want /var/lib/splice-updater/verified.json", cfg.StatePath)
+	}
+}
+
+func TestLoad_StateFile(t *testing.T) {
+	t.Setenv("SV_SEED_SCAN_URL", "https://scan.example.com")
+
+	t.Setenv("STATE_FILE", "/data/custom.json")
+	if cfg, err := Load(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	} else if cfg.StatePath != "/data/custom.json" {
+		t.Errorf("state path = %q, want /data/custom.json", cfg.StatePath)
+	}
+
+	t.Setenv("STATE_FILE", "0")
+	if cfg, err := Load(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	} else if cfg.StatePath != "" {
+		t.Errorf("STATE_FILE=0 should disable persistence, got %q", cfg.StatePath)
+	}
 }
 
 func TestLoad_SlackAppToken_OK(t *testing.T) {
