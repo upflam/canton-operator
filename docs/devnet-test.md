@@ -10,7 +10,7 @@ This runs the agent against a real devnet validator with real SV consensus: poll
 
 ## Step 0 — Point your validator config at `:auto` (strongly recommended)
 
-The agent seeds a local `:auto` tag on its first run — the dry-run in Step 2 does this. Because `:auto` is a local tag, switch the ref only *after* that first run; switching before makes compose try to pull `:auto` from the registry and fail with `manifest unknown`. Strongly recommended: otherwise any `docker compose up -d` re-applies your pinned (old) version — a downgrade that can corrupt the database once a newer release has migrated it.
+The agent seeds a local `:auto` tag on its first run (Step 1). Because `:auto` is a local tag, switch the ref only *after* that first run; switching before makes compose try to pull `:auto` from the registry and fail with `manifest unknown`. Strongly recommended: otherwise any `docker compose up -d` re-applies your pinned (old) version — a downgrade that can corrupt the database once a newer release has migrated it.
 
 ```sh
 # after the agent's first run has created the :auto tag:
@@ -31,19 +31,11 @@ docker compose up -d   # pulls the agent + AI classifier images from GHCR
 
 On its first cycle the agent seeds a local `:auto` tag from each currently running container. From that point on it applies eligible updates automatically and always recreates containers with the `:auto` image reference, so `docker compose up -d` stays aligned with whatever version the agent last applied.
 
-## Step 2 — Dry run first
+## Step 2 — Update
 
-Run the agent once with `--dry-run`. You should see SV polling, `consensus reached version=<X>`, container discovery, and `[dry-run] would pull ... recreate` for anything behind X. Nothing changes.
+On each cycle the agent applies any pending update, recreates the containers in order (participant → validator → UIs), and waits for each container's HEALTHCHECK to pass before continuing. Follow it with `docker compose logs -f agent`.
 
-```sh
-docker compose run --rm agent --dry-run
-```
-
-## Step 3 — Real update
-
-Restart normally (without `--dry-run`). On the next cycle the agent applies any pending update, recreates the containers in order (participant → validator → UIs), and waits for each container's HEALTHCHECK to pass before continuing.
-
-## Step 4 — Verify
+## Step 3 — Verify
 
 ```sh
 docker ps --format '{{.Names}}\t{{.Image}}'
@@ -52,11 +44,11 @@ docker image inspect --format '{{.Id}}' <repo>/validator-app:auto   # :auto → 
 
 Then re-run `docker compose up -d` on the validator and confirm `docker ps` still shows the updated version — Compose resolves `:auto` to what the agent last set, so there is no version drift on restart.
 
-## Step 5 — Safety branches
+## Step 4 — Safety branches
 
 - **No consensus** — if the SVs disagree or too few respond, the agent logs "no consensus" and skips the cycle.
 - **Classifier alert** (`UPDATE_MODE=ai`) — when the classifier flags an operator action (or cannot classify), the agent alerts instead of updating.
-- **Failure path** — if a pull or recreate fails, the agent stops at that step and alerts. It does **not** roll back.
+- **Failure path** — images are pulled for every component before any `:auto` tag moves. A failed pull alerts and touches nothing; a failed recreate stops the rollout and alerts, with every `:auto` already on the new version. It does **not** roll back.
 - **Rollout window** — set `ROLLOUT_WINDOW=HH:MM-HH:MM` (in `ROLLOUT_WINDOW_TZ`, default UTC) to restrict when updates apply; outside the window the agent defers and logs why.
 - **Slack** — set `SLACK_WEBHOOK_URL` to get alerts delivered; without it they appear as `[ALERT]` log lines.
 

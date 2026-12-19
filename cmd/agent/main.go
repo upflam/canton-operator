@@ -37,7 +37,6 @@ func main() {
 	}
 
 	mode := flag.String("mode", "auto", "rollout engine: auto|docker|kubernetes")
-	dryRun := flag.Bool("dry-run", false, "log what would happen without applying any updates")
 	flag.Parse()
 
 	cfg, err := config.Load()
@@ -47,7 +46,7 @@ func main() {
 	}
 
 	resolved := resolveMode(*mode)
-	e, err := buildEngine(resolved)
+	e, err := buildEngine(resolved, cfg.StatePath)
 	if err != nil {
 		slog.Error("engine init failed", slog.String("mode", resolved), slog.Any("err", err))
 		os.Exit(1)
@@ -61,7 +60,7 @@ func main() {
 		}
 	}
 
-	rt, err := agent.Build(cfg, *dryRun)
+	rt, err := agent.Build(cfg)
 	if err != nil {
 		slog.Error("config error", slog.Any("err", err))
 		os.Exit(1)
@@ -130,7 +129,7 @@ func runApply(args []string) int {
 		return 1
 	}
 
-	e, err := buildEngine(resolveMode("auto"))
+	e, err := buildEngine(resolveMode("auto"), cfg.StatePath)
 	if err != nil {
 		slog.Error("engine init failed", slog.Any("err", err))
 		return 1
@@ -140,7 +139,7 @@ func runApply(args []string) int {
 		cfg.SVSeedScanURL = autoDetectScanURL(e)
 	}
 
-	rt, err := agent.Build(cfg, false)
+	rt, err := agent.Build(cfg)
 	if err != nil {
 		slog.Error("config error", slog.Any("err", err))
 		return 1
@@ -163,10 +162,10 @@ func resolveMode(mode string) string {
 	return "docker"
 }
 
-func buildEngine(mode string) (rollout.Engine, error) {
+func buildEngine(mode, statePath string) (rollout.Engine, error) {
 	switch mode {
 	case "docker":
-		return dockerengine.New()
+		return dockerengine.New(statePath)
 	case "kubernetes":
 		return kube.New()
 	default:

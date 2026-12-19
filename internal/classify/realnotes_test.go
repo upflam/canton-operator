@@ -63,20 +63,22 @@ type realNotesCase struct {
 }
 
 var realNotesCases = []realNotesCase{
-	{"0.9.0", Auto},  // optional add-ons (wallet-gateway/portfolio) + AUDIENCE equality (already satisfied); no core action
-	{"0.8.4", Auto},  // Canton upgrade only
-	{"0.8.3", Auto},  // Canton + base image + bugfix
-	{"0.7.1", Auto},  // idempotency bugfix
-	{"0.6.14", Auto}, // added optional limit + bugfix
-	{"0.6.12", Auto}, // security contexts + metric
-	{"0.6.9", Auto},  // optional Helm override + base image
-	{"0.8.0", Auto},  // breaking API/Daml, but app-handled + SV vote; validators update normally
-	{"0.7.5", Auto},  // new rate-limiting config option WITH a default (no action)
-	{"0.7.4", Alert}, // removed config keys — operators who set them must clean config
-	{"0.7.3", Auto},  // temporary env var is for Super Validators, not validators
-	{"0.7.0", Auto},  // future PG14 EOL warning + API endpoint removal (no immediate action)
-	{"0.6.6", Auto},  // deprecated public API endpoints removed (consumers, not validator config)
-	{"0.6.2", Auto},  // deprecation notice only (planned for a later release)
-	{"0.6.1", Auto},  // "applied like any other upgrade"
-	{"0.6.10", Auto}, // optional secretOverrides Helm feature
+	{"0.9.0", Auto},   // optional add-ons (wallet-gateway/portfolio) + AUDIENCE equality (already satisfied); no core action
+	{"0.8.4", Auto},   // Canton upgrade only
+	{"0.8.3", Auto},   // Canton + base image + bugfix
+	{"0.7.1", Auto},   // idempotency bugfix
+	{"0.6.14", Auto},  // added optional limit + bugfix
+	{"0.6.12", Auto},  // security contexts + metric
+	{"0.6.9", Auto},   // optional Helm override + base image
+	{"0.8.0", Auto},   // breaking API/Daml, but app-handled + SV vote; validators update normally
+	{"0.7.5", Auto},   // new rate-limiting config option WITH a default (no action)
+	{"0.7.4", Alert},  // removed config keys — operators who set them must clean config
+	{"0.7.3", Auto},   // temporary env var is for Super Validators, not validators
+	{"0.7.0", Auto},   // future PG14 EOL warning + API endpoint removal (no immediate action)
+	{"0.6.6", Auto},   // deprecated public API endpoints removed (consumers, not validator config)
+	{"0.6.2", Auto},   // deprecation notice only (planned for a later release)
+	{"0.6.1", Auto},   // "applied like any other upgrade"
+	{"0.6.10", Auto},  // optional secretOverrides Helm feature
+	{"0.10.3", Alert}, // participant Admin API auth on by default; opt out or configure first
+	{"0.11.0", Alert}, // auth enabled by default; config must change before upgrading
 }

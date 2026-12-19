@@ -22,6 +22,7 @@ type Container struct {
 	// RunningImageID is the image this container actually runs, independent of
 	// where the shared :auto tag points (several validators may share one host).
 	RunningImageID string
+	Project        string
 }
 
 // Client wraps the Docker SDK client and exposes the operations the agent needs.
@@ -65,6 +66,7 @@ func (c *Client) Discover(managed map[string]bool) ([]Container, error) {
 			Name:           strings.TrimPrefix(insp.Name, "/"),
 			Image:          img,
 			RunningImageID: insp.Image,
+			Project:        insp.Config.Labels["com.docker.compose.project"],
 		})
 	}
 	return res, nil
@@ -126,8 +128,8 @@ func (c *Client) EnsureAutoTag(cont Container) (string, error) {
 // cached, so the next cycle resumes cheaply.
 const pullTimeout = 15 * time.Minute
 
-// PullAndRetag pulls repo:ver, optionally verifies the digest, then retags it as repo:auto.
-func (c *Client) PullAndRetag(repo, ver, digest string) error {
+// Pull pulls repo:ver and, if digest is set, verifies it.
+func (c *Client) Pull(repo, ver, digest string) error {
 	ctx := context.Background()
 	targetRef := repo + ":" + ver
 
@@ -168,8 +170,13 @@ func (c *Client) PullAndRetag(repo, ver, digest string) error {
 		}
 	}
 
-	autoRef := repo + ":auto"
-	if err := c.cli.ImageTag(ctx, targetRef, autoRef); err != nil {
+	return nil
+}
+
+// Retag points repo:auto at repo:ver, which must already be local.
+func (c *Client) Retag(repo, ver string) error {
+	targetRef, autoRef := repo+":"+ver, repo+":auto"
+	if err := c.cli.ImageTag(context.Background(), targetRef, autoRef); err != nil {
 		return fmt.Errorf("tag %s → %s: %w", targetRef, autoRef, err)
 	}
 	return nil
@@ -198,6 +205,87 @@ func (c *Client) WaitHealthy(containerID string, timeout time.Duration) error {
 		id = id[:12]
 	}
 	return fmt.Errorf("container %s did not become healthy within %s", id, timeout)
+}
+
+// Status is a health snapshot of one managed container, used by the health-watch loop.
+type Status struct {
+	ID           string
+	Name         string
+	Component    string // short image name
+	Healthy      bool
+	Stopped      bool   // stopped on purpose; neither healthy nor down
+	Detail       string // when not healthy: the reason (e.g. "restarting", "unhealthy", "exited")
+	RestartCount int
+}
+
+// stableAfter: between crashes Docker reports a crash-looping container as running.
+const stableAfter = 2 * time.Minute
+
+// Statuses matches containers by short image name.
+func (c *Client) Statuses(managed map[string]bool) ([]Status, error) {
+	ctx := context.Background()
+	list, err := c.cli.ContainerList(ctx, container.ListOptions{All: true})
+	if err != nil {
+		return nil, fmt.Errorf("container list: %w", err)
+	}
+	var res []Status
+	for _, s := range list {
+		insp, err := c.cli.ContainerInspect(ctx, s.ID)
+		if err != nil || insp.ContainerJSONBase == nil || insp.Config == nil {
+			continue
+		}
+		short := ShortImageName(insp.Config.Image)
+		if !managed[short] {
+			continue
+		}
+		res = append(res, statusOf(insp, short, time.Now()))
+	}
+	return res, nil
+}
+
+// statusOf treats "starting" as healthy and an exit under a restart policy as a deliberate stop.
+func statusOf(insp container.InspectResponse, component string, now time.Time) Status {
+	st := Status{
+		ID:           insp.ID,
+		Name:         strings.TrimPrefix(insp.Name, "/"),
+		Component:    component,
+		Healthy:      true,
+		RestartCount: insp.RestartCount,
+	}
+	state := insp.State
+	if state == nil {
+		return st
+	}
+	switch {
+	case state.Status == "exited" && stoppedByHand(insp.HostConfig):
+		st.Healthy, st.Stopped, st.Detail = false, true, "stopped"
+	case state.Health != nil && state.Health.Status == "unhealthy":
+		st.Healthy, st.Detail = false, "unhealthy"
+	case state.Status == "restarting":
+		st.Healthy, st.Detail = false, "restarting"
+	case state.Status == "exited" || state.Status == "dead":
+		st.Healthy, st.Detail = false, state.Status
+	case state.Status == "created":
+		// Left here when start fails; during a normal recreate it lasts only a moment.
+		st.Healthy, st.Detail = false, "created but not started"
+	case state.Running && insp.RestartCount > 0:
+		started, err := time.Parse(time.RFC3339Nano, state.StartedAt)
+		if err == nil && now.Sub(started) < stableAfter {
+			st.Healthy, st.Detail = false, fmt.Sprintf("crash-looping (%d restarts)", insp.RestartCount)
+		}
+	}
+	return st
+}
+
+func stoppedByHand(hc *container.HostConfig) bool {
+	if hc == nil {
+		return false
+	}
+	switch hc.RestartPolicy.Name {
+	case container.RestartPolicyAlways, container.RestartPolicyUnlessStopped:
+		return true
+	}
+	return false
 }
 
 // Recreate replaces the container with one using the same name, Config,

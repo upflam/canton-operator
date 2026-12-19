@@ -141,6 +141,9 @@ func TestRequiresOperatorAction(t *testing.T) {
 		{"new env var abbrev", "Operators must add a new required env var before starting.", true},
 		{"boot workaround set", "Workaround: set ADDITIONAL_CONFIG_DELAY=30s in your config.", true},
 		{"until next patch", "Some nodes fail to boot; set EXTRA_ENABLE=true until the next patch.", true},
+		{"requires additional setup (0.10.3 admin auth)", "Participant Admin API authentication is opt-in and requires additional setup in the auth provider.", true},
+		{"explicit opt-out to keep running (0.11.0)", "From 0.11.0 it will be enabled by default and require an explicit opt-out configuration to keep running without it.", true},
+		{"admin api auth enabled by default", "Participant admin API authentication will be enabled by default from this release.", true},
 		// AUTO distractors that must NOT match (per operator feedback)
 		{"existing envs must be equal (0.9.0)", "This requires LEDGER_API_AUTH_AUDIENCE and VALIDATOR_AUTH_AUDIENCE in .env to be equal.", false},
 		{"SV-only env, not new (0.7.3)", "Supervalidators must temporarily set the following environment variable ADDITIONAL_CONFIG_VIEW_CHANGE_TIMEOUT.", false},
@@ -148,6 +151,7 @@ func TestRequiresOperatorAction(t *testing.T) {
 		{"functionality removed is not config", "The deprecated TransferCommand functionality has been fully removed.", false},
 		{"added config is not removal", "Added a new optional configuration option with a default.", false},
 		{"deprecation planned next release", "This endpoint is planned for removal in the next release.", false},
+		{"auth mention without action", "A new optional dashboard surfaces participant Admin API authentication status.", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

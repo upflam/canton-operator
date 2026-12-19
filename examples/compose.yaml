@@ -32,6 +32,9 @@ services:
       # Raw socket access is root-equivalent; in production prefer a socket-proxy
       # such as tecnativa/docker-socket-proxy.
       - /var/run/docker.sock:/var/run/docker.sock
+      # Persist the confirmed-version cache so recreating this container does not
+      # re-alert on validators already at the target (STATE_FILE default path).
+      - updater-state:/var/lib/splice-updater
 
     # To join the validator's compose network (e.g. for internal hostname resolution):
     # networks:
@@ -49,6 +52,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
+
+volumes:
+  updater-state:
 
 # networks:
 #   validator_default:

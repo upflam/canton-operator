@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// AlertPrefix heads every alert, text or Block Kit.
+const AlertPrefix = ":rotating_light: [validator-update-agent] "
+
 // Notifier sends one-way alerts to a Slack-compatible webhook ({"text": ...}).
 type Notifier struct {
 	webhookURL string
@@ -30,11 +33,16 @@ func (n *Notifier) Notify(format string, args ...any) {
 	n.post(slog.LevelInfo, "[UPDATED] ", ":white_check_mark:", fmt.Sprintf(format, args...))
 }
 
+// Info reports a neutral outcome that is neither a success nor a failure.
+func (n *Notifier) Info(format string, args ...any) {
+	n.post(slog.LevelInfo, "[INFO] ", ":information_source:", fmt.Sprintf(format, args...))
+}
+
 // AlertBlocks sends a Slack Block Kit message; logSummary is what gets logged.
 func (n *Notifier) AlertBlocks(logSummary string, blocks any) {
 	slog.Warn("[ALERT] " + logSummary)
 	n.postJSON(map[string]any{
-		"text":   ":rotating_light: [validator-update-agent] " + logSummary,
+		"text":   AlertPrefix + logSummary,
 		"blocks": blocks,
 	})
 }

@@ -9,7 +9,7 @@ Everything is in [`scripts/manual-smoke-test.sh`](../scripts/manual-smoke-test.s
 ```sh
 scripts/manual-smoke-test.sh all      # every scenario end to end, then tear down
 # or step by step:
-scripts/manual-smoke-test.sh up | sv | dryrun | run | verify | idem \
+scripts/manual-smoke-test.sh up | sv | run | verify | idem \
                              | migration | noconsensus | notify \
                              | alert | apply | slackbtn | down
 ```
@@ -23,7 +23,6 @@ Needs Docker running, plus `go` and `python3`. On macOS the script points `DOCKE
 |------|-----------|
 | `up` | one-time operator setup: `:auto` = v1.10.1, container running |
 | `sv` | fake SV `/info` now advertises the newer v1.10.2 |
-| `dryrun` | consensus reached, natural-language log, nothing changed |
 | `run` | pull v1.10.2 → retag `:auto` → recreate via the Docker API |
 | `verify` | `:auto` now points at v1.10.2; `Config.Image` stays `:auto` |
 | `idem` | a second run is a no-op — logs `all containers at v1.10.2` |

@@ -15,8 +15,8 @@ const (
 	layaDefaultBaseURL = "http://localhost:8000"
 	layaModel          = "laya"
 	layaHTTPTimeout    = 30 * time.Second
-	// Fits the model's context; operator-action callouts appear early in notes.
-	layaMaxNotesChars = 1500
+	// The model reads only ~512 tokens; this cap just bounds the request.
+	layaMaxNotesChars = 8000
 )
 
 // Laya classifies a release by asking the Laya model whether its notes require operator action.

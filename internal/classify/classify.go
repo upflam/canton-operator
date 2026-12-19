@@ -30,10 +30,8 @@ type Classifier interface {
 	Classify(ctx context.Context, version string) (decision Decision, reason string, err error)
 }
 
-// operatorActionSignals are high-precision phrases meaning a standard validator
-// operator must act before upgrading: removed config keys, a new required env var,
-// or a documented boot workaround. Kept deliberately narrow to avoid matching
-// benign notes (existing env vars, SV-only settings, removed endpoints).
+// operatorActionSignals are high-precision phrases meaning the operator must act before
+// upgrading. Kept narrow so benign notes don't match.
 var operatorActionSignals = []struct {
 	re     *regexp.Regexp
 	reason string
@@ -44,6 +42,12 @@ var operatorActionSignals = []struct {
 		"new required environment variable"},
 	{regexp.MustCompile(`(?i)\bworkaround\b[^.]*?\bset\b|\buntil the next (?:patch|release)\b`),
 		"documented boot workaround"},
+	{regexp.MustCompile(`(?i)\brequires?\b[^.]*?\b(?:additional|extra|manual)\s+(?:setup|configuration|config|steps?)\b`),
+		"requires additional setup before upgrading"},
+	{regexp.MustCompile(`(?i)\bopt-?out\b[^.]*?\b(?:config(?:uration)?|to keep (?:it )?(?:running|working))`),
+		"explicit opt-out config required to keep the node running"},
+	{regexp.MustCompile(`(?i)\b(?:auth\w*|authentication|admin[\s-]?api)\b[^.]*?\benabled by default\b`),
+		"auth/security enabled by default — operator must opt out or configure"},
 }
 
 // requiresOperatorAction reports whether notes contain a must-act signal.
