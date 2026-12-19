@@ -18,7 +18,8 @@ type dockerClient interface {
 	FindContainerEnv(key string) (string, bool)
 	ImageExists(ref string) bool
 	ImageID(ref string) string
-	PullAndRetag(repo, ver, digest string) error
+	Pull(repo, ver, digest string) error
+	Retag(repo, ver string) error
 	Recreate(cont dockerx.Container, image string) (string, error)
 	WaitHealthy(containerID string, timeout time.Duration) error
 	Statuses(managed map[string]bool) ([]dockerx.Status, error)
@@ -120,6 +121,33 @@ func (e *Engine) NeedsUpdate(w rollout.Workload, t rollout.Target) (bool, error)
 	return v.Version != t.Version || v.ImageID == "" || v.ImageID != c.RunningImageID, nil
 }
 
+// Prepare pulls everything before moving any :auto tag.
+func (e *Engine) Prepare(ws []rollout.Workload, t rollout.Target) error {
+	var repos []string
+	seen := map[string]bool{}
+	for _, w := range ws {
+		c, ok := w.Handle.(dockerx.Container)
+		if !ok {
+			return fmt.Errorf("Prepare: unexpected Handle type %T", w.Handle)
+		}
+		if repo := dockerx.RepoNoTag(c.Image); !seen[repo] {
+			seen[repo] = true
+			repos = append(repos, repo)
+		}
+	}
+	for _, repo := range repos {
+		if err := e.client.Pull(repo, t.Version, t.Digest); err != nil {
+			return err
+		}
+	}
+	for _, repo := range repos {
+		if err := e.client.Retag(repo, t.Version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *Engine) Apply(w rollout.Workload, t rollout.Target) (bool, error) {
 	c, ok := w.Handle.(dockerx.Container)
 	if !ok {
@@ -128,10 +156,6 @@ func (e *Engine) Apply(w rollout.Workload, t rollout.Target) (bool, error) {
 	repo := dockerx.RepoNoTag(c.Image)
 	targetRef := repo + ":" + t.Version
 	runningID := c.RunningImageID
-
-	if err := e.client.PullAndRetag(repo, t.Version, t.Digest); err != nil {
-		return false, err
-	}
 
 	targetID := e.client.ImageID(targetRef)
 

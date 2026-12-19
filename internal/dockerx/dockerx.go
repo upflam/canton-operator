@@ -128,8 +128,8 @@ func (c *Client) EnsureAutoTag(cont Container) (string, error) {
 // cached, so the next cycle resumes cheaply.
 const pullTimeout = 15 * time.Minute
 
-// PullAndRetag pulls repo:ver, optionally verifies the digest, then retags it as repo:auto.
-func (c *Client) PullAndRetag(repo, ver, digest string) error {
+// Pull pulls repo:ver and, if digest is set, verifies it.
+func (c *Client) Pull(repo, ver, digest string) error {
 	ctx := context.Background()
 	targetRef := repo + ":" + ver
 
@@ -170,8 +170,13 @@ func (c *Client) PullAndRetag(repo, ver, digest string) error {
 		}
 	}
 
-	autoRef := repo + ":auto"
-	if err := c.cli.ImageTag(ctx, targetRef, autoRef); err != nil {
+	return nil
+}
+
+// Retag points repo:auto at repo:ver, which must already be local.
+func (c *Client) Retag(repo, ver string) error {
+	targetRef, autoRef := repo+":"+ver, repo+":auto"
+	if err := c.cli.ImageTag(context.Background(), targetRef, autoRef); err != nil {
 		return fmt.Errorf("tag %s → %s: %w", targetRef, autoRef, err)
 	}
 	return nil

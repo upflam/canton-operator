@@ -48,7 +48,7 @@ Then re-run `docker compose up -d` on the validator and confirm `docker ps` stil
 
 - **No consensus** — if the SVs disagree or too few respond, the agent logs "no consensus" and skips the cycle.
 - **Classifier alert** (`UPDATE_MODE=ai`) — when the classifier flags an operator action (or cannot classify), the agent alerts instead of updating.
-- **Failure path** — if a pull or recreate fails, the agent stops at that step and alerts. It does **not** roll back.
+- **Failure path** — images are pulled for every component before any `:auto` tag moves. A failed pull alerts and touches nothing; a failed recreate stops the rollout and alerts, with every `:auto` already on the new version. It does **not** roll back.
 - **Rollout window** — set `ROLLOUT_WINDOW=HH:MM-HH:MM` (in `ROLLOUT_WINDOW_TZ`, default UTC) to restrict when updates apply; outside the window the agent defers and logs why.
 - **Slack** — set `SLACK_WEBHOOK_URL` to get alerts delivered; without it they appear as `[ALERT]` log lines.
 

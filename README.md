@@ -18,14 +18,14 @@ On each cycle, the agent:
 
 2. **Checks the release notes (when `UPDATE_MODE=ai`).** An AI classifier (fine-tuned decision model, Python sidecar) reads the release notes and checks for required operator actions, such as a new environment variable, config change, or manual migration step; a deterministic rule backs it for the clear-cut must-act signals. If operator action is required, or classification fails, the agent alerts instead of updating. With `UPDATE_MODE=always` the agent skips this check and applies every consensus version.
 
-3. **Applies the update.** If the release can be updated automatically and the current time is within the configured rollout window, the agent pulls the target images and recreates the containers through the Docker API while keeping the existing container configuration. If an update fails, the operator is notified through Slack. There is no automatic rollback; a health watch keeps alerting on containers that stay down until they recover.
+3. **Applies the update.** If the release can be updated automatically and the current time is within the configured rollout window, the agent pulls every target image, points the `:auto` tags at them, and then recreates the containers through the Docker API while keeping the existing container configuration. If an update fails, the operator is notified through Slack. There is no automatic rollback; a health watch keeps alerting on containers that stay down until they recover.
 
 ```text
 one cycle
   poll SV /info  ──►  < 2/3 agree ............... do nothing
                       outside rollout window .... defer
                       classifier says alert ..... alert
-                      otherwise ................. pull → retag :auto → recreate
+                      otherwise ................. pull all → retag all :auto → recreate
                                                   (participant → validator → rest)
 ```
 

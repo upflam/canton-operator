@@ -55,6 +55,9 @@ type fakeEngine struct {
 	needsUpdate map[string]bool // component -> needs update
 	applied     []string        // component names in Apply call order
 	applyErr    map[string]error
+	prepared    []string         // component names passed to Prepare
+	prepareErr  map[string]error // component -> error from a Prepare that includes it
+	events      []string         // "prepare" and "apply:<component>", in call order
 	statuses    []rollout.ContainerStatus
 }
 
@@ -62,6 +65,7 @@ func newFakeEngine() *fakeEngine {
 	return &fakeEngine{
 		needsUpdate: map[string]bool{},
 		applyErr:    map[string]error{},
+		prepareErr:  map[string]error{},
 	}
 }
 
@@ -81,14 +85,27 @@ func (f *fakeEngine) NeedsUpdate(w rollout.Workload, _ rollout.Target) (bool, er
 	return f.needsUpdate[w.Component], nil
 }
 
-func (f *fakeEngine) Apply(w rollout.Workload, _ rollout.Target) (bool, error) {
-	f.applied = append(f.applied, w.Component)
-	err := f.applyErr[w.Component]
-	return err == nil, err
+func (f *fakeEngine) Prepare(ws []rollout.Workload, _ rollout.Target) error {
+	f.events = append(f.events, "prepare")
+	var err error
+	for _, w := range ws {
+		f.prepared = append(f.prepared, w.Component)
+		if e := f.prepareErr[w.Component]; e != nil {
+			err = e
+		}
+	}
+	return err
 }
 
 func (f *fakeEngine) Statuses(map[string]bool) ([]rollout.ContainerStatus, error) {
 	return f.statuses, nil
+}
+
+func (f *fakeEngine) Apply(w rollout.Workload, _ rollout.Target) (bool, error) {
+	f.events = append(f.events, "apply:"+w.Component)
+	f.applied = append(f.applied, w.Component)
+	err := f.applyErr[w.Component]
+	return err == nil, err
 }
 
 func svServer(t *testing.T, version string) *httptest.Server {
@@ -352,6 +369,129 @@ func TestUpdateCycle_NotifiesOnSuccess(t *testing.T) {
 	}
 }
 
+func TestUpdateCycle_PreparesAllBeforeRecreate(t *testing.T) {
+	sv := svServer(t, "0.11.0")
+	defer sv.Close()
+
+	e := newFakeEngine()
+	e.workloads = []rollout.Workload{
+		{Name: "participant-1", Component: "canton-participant"},
+		{Name: "validator-1", Component: "validator-app"},
+	}
+	e.needsUpdate["canton-participant"] = true
+	e.needsUpdate["validator-app"] = true
+	e.applyErr["canton-participant"] = errors.New("did not become healthy within 2m0s")
+
+	if err := updateGroupOnce(context.Background(), baseCfg(), notify.New(""), e, coreGroup(checkerFor(t, sv), nil), newAlertState()); err == nil {
+		t.Fatal("core failure must return an error")
+	}
+	if want := []string{"prepare", "apply:canton-participant"}; strings.Join(e.events, ",") != strings.Join(want, ",") {
+		t.Fatalf("events = %v, want %v", e.events, want)
+	}
+	if strings.Join(e.prepared, ",") != "canton-participant,validator-app" {
+		t.Fatalf("prepare must cover every pending component, got %v", e.prepared)
+	}
+}
+
+func TestUpdateCycle_PrepareFailureTouchesNothing(t *testing.T) {
+	sv := svServer(t, "0.11.0")
+	defer sv.Close()
+	hook, texts := webhookRecorder(t)
+	defer hook.Close()
+
+	e := newFakeEngine()
+	e.workloads = []rollout.Workload{
+		{Name: "participant-1", Component: "canton-participant"},
+		{Name: "validator-1", Component: "validator-app"},
+	}
+	e.needsUpdate["canton-participant"] = true
+	e.needsUpdate["validator-app"] = true
+	e.prepareErr["validator-app"] = errors.New("pull validator-app:0.11.0: registry unavailable")
+
+	state := newAlertState()
+	for range 2 {
+		if err := updateGroupOnce(context.Background(), baseCfg(), notify.New(hook.URL), e, coreGroup(checkerFor(t, sv), nil), state); err != nil {
+			t.Fatalf("a failed pull is retried next cycle, not an error: %v", err)
+		}
+	}
+	if len(e.applied) != 0 {
+		t.Fatalf("no container may be recreated after a failed prepare; applied=%v", e.applied)
+	}
+	got := texts()
+	if len(got) != 1 || !strings.Contains(got[0], "not started") || strings.Contains(got[0], "DEGRADED") {
+		t.Fatalf("want one not-started alert across two cycles, got %v", got)
+	}
+}
+
+// A failed pull in one group must not hold back the groups after it.
+func TestTick_PrepareFailureDoesNotBlockLaterGroups(t *testing.T) {
+	sv := svServer(t, "0.11.0")
+	defer sv.Close()
+
+	e := newFakeEngine()
+	e.workloads = []rollout.Workload{
+		{Name: "gateway-1", Component: "wallet-gateway"},
+		{Name: "portfolio-1", Component: "splice-portfolio"},
+	}
+	e.needsUpdate["wallet-gateway"] = true
+	e.needsUpdate["splice-portfolio"] = true
+	e.prepareErr["wallet-gateway"] = errors.New("registry unavailable")
+
+	cfg := baseCfg()
+	cfg.Groups = []Group{
+		{Name: "wallet-gateway", Components: map[string]bool{"wallet-gateway": true}, Resolver: fakeVersionResolver{version: "1.2.0"}, Classifier: classify.Fixed(classify.Auto)},
+		{Name: "portfolio", Components: map[string]bool{"splice-portfolio": true}, Resolver: fakeVersionResolver{version: "2.0.0"}, Classifier: classify.Fixed(classify.Auto)},
+	}
+	if err := tick(context.Background(), cfg, notify.New(""), e, newAlertState()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if strings.Join(e.applied, ",") != "splice-portfolio" {
+		t.Fatalf("portfolio must still update, applied=%v", e.applied)
+	}
+}
+
+func TestUpdateCycle_PausesWhileCoreUnhealthy(t *testing.T) {
+	sv := svServer(t, "0.11.0")
+	defer sv.Close()
+	hook, texts := webhookRecorder(t)
+	defer hook.Close()
+
+	e := newFakeEngine()
+	e.workloads = []rollout.Workload{
+		{Name: "participant-1", Component: "canton-participant"},
+		{Name: "validator-1", Component: "validator-app"},
+		{Name: "wallet-1", Component: "wallet-web-ui"},
+	}
+	e.needsUpdate["validator-app"] = true // participant already recreated on 0.11.0
+	e.needsUpdate["wallet-web-ui"] = true
+	e.statuses = []rollout.ContainerStatus{
+		{Name: "participant-1", Component: "canton-participant", Detail: "crash-looping (4 restarts)"},
+		{Name: "validator-1", Component: "validator-app", Healthy: true},
+	}
+
+	state := newAlertState()
+	for range 2 {
+		if err := updateGroupOnce(context.Background(), baseCfg(), notify.New(hook.URL), e, coreGroup(checkerFor(t, sv), nil), state); err != nil {
+			t.Fatalf("updateGroupOnce: %v", err)
+		}
+	}
+	if len(e.applied) != 0 || len(e.prepared) != 0 {
+		t.Fatalf("nothing may be pulled or recreated while the participant is down; prepared=%v applied=%v", e.prepared, e.applied)
+	}
+	got := texts()
+	if len(got) != 1 || !strings.Contains(got[0], "paused") || !strings.Contains(got[0], "participant-1") {
+		t.Fatalf("want one paused alert naming the participant, got %v", got)
+	}
+
+	e.statuses[0].Healthy = true
+	if err := updateGroupOnce(context.Background(), baseCfg(), notify.New(hook.URL), e, coreGroup(checkerFor(t, sv), nil), state); err != nil {
+		t.Fatalf("updateGroupOnce: %v", err)
+	}
+	if strings.Join(e.applied, ",") != "validator-app,wallet-web-ui" {
+		t.Fatalf("rollout must resume once the participant recovers, applied=%v", e.applied)
+	}
+}
+
 // A core failure sends one red summary and skips the remaining containers.
 func TestUpdateCycle_DegradedSummaryOnCoreFailure(t *testing.T) {
 	sv := svServer(t, "0.10.3")
@@ -433,48 +573,6 @@ func TestApplyForced_ReportsOutcome(t *testing.T) {
 	}
 	if got := texts(); len(got) != 2 || !strings.Contains(got[1], "not applied") {
 		t.Fatalf("want a notice that the approval did not apply, got %v", got)
-	}
-}
-
-func TestUpdateCycle_PausesWhileCoreUnhealthy(t *testing.T) {
-	sv := svServer(t, "0.11.0")
-	defer sv.Close()
-	hook, texts := webhookRecorder(t)
-	defer hook.Close()
-
-	e := newFakeEngine()
-	e.workloads = []rollout.Workload{
-		{Name: "participant-1", Component: "canton-participant"},
-		{Name: "validator-1", Component: "validator-app"},
-		{Name: "wallet-1", Component: "wallet-web-ui"},
-	}
-	e.needsUpdate["validator-app"] = true // participant already recreated on 0.11.0
-	e.needsUpdate["wallet-web-ui"] = true
-	e.statuses = []rollout.ContainerStatus{
-		{Name: "participant-1", Component: "canton-participant", Detail: "crash-looping (4 restarts)"},
-		{Name: "validator-1", Component: "validator-app", Healthy: true},
-	}
-
-	state := newAlertState()
-	for range 2 {
-		if err := updateGroupOnce(context.Background(), baseCfg(), notify.New(hook.URL), e, coreGroup(checkerFor(t, sv), nil), state); err != nil {
-			t.Fatalf("updateGroupOnce: %v", err)
-		}
-	}
-	if len(e.applied) != 0 {
-		t.Fatalf("nothing may be recreated while the participant is down; applied=%v", e.applied)
-	}
-	got := texts()
-	if len(got) != 1 || !strings.Contains(got[0], "paused") || !strings.Contains(got[0], "participant-1") {
-		t.Fatalf("want one paused alert naming the participant, got %v", got)
-	}
-
-	e.statuses[0].Healthy = true
-	if err := updateGroupOnce(context.Background(), baseCfg(), notify.New(hook.URL), e, coreGroup(checkerFor(t, sv), nil), state); err != nil {
-		t.Fatalf("updateGroupOnce: %v", err)
-	}
-	if strings.Join(e.applied, ",") != "validator-app,wallet-web-ui" {
-		t.Fatalf("rollout must resume once the participant recovers, applied=%v", e.applied)
 	}
 }
 
@@ -781,6 +879,35 @@ func TestApplyForced_AppliesMatchingVersion(t *testing.T) {
 	}
 	if len(e.applied) != 1 || e.applied[0] != "canton-participant" {
 		t.Fatalf("expected canton-participant applied, got %v", e.applied)
+	}
+}
+
+// Approving from Slack stages every component before recreating any of them.
+func TestApplyForced_PreparesAllBeforeRecreate(t *testing.T) {
+	e := newFakeEngine()
+	e.workloads = []rollout.Workload{
+		{Name: "validator-1", Component: "validator-app"},
+		{Name: "participant-1", Component: "canton-participant"},
+	}
+	e.needsUpdate["canton-participant"] = true
+	e.needsUpdate["validator-app"] = true
+	e.applyErr["canton-participant"] = errors.New("did not become healthy within 2m0s")
+
+	cfg := baseCfg()
+	cfg.Groups = []Group{{
+		Name:       "Splice",
+		Components: map[string]bool{"canton-participant": true, "validator-app": true},
+		Resolver:   fakeVersionResolver{version: "0.11.0"},
+	}}
+
+	if err := ApplyForced(context.Background(), cfg, e, "0.11.0"); err == nil {
+		t.Fatal("core failure must return an error")
+	}
+	if want := []string{"prepare", "apply:canton-participant"}; strings.Join(e.events, ",") != strings.Join(want, ",") {
+		t.Fatalf("events = %v, want %v", e.events, want)
+	}
+	if strings.Join(e.prepared, ",") != "canton-participant,validator-app" {
+		t.Fatalf("prepare must cover every pending component, got %v", e.prepared)
 	}
 }
 

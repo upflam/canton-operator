@@ -12,10 +12,11 @@ import (
 	"github.com/upflam/canton-node-operator/internal/rollout"
 )
 
-// fakeDocker simulates the Docker image store and records recreates. PullAndRetag
-// moves the shared repo:auto tag to the pulled version, mirroring the real daemon.
+// fakeDocker simulates the Docker image store and records pulls and recreates.
 type fakeDocker struct {
 	images      map[string]string // ref -> image id
+	pulled      []string          // repos pulled, in order
+	pullErr     map[string]error  // repo -> pull error
 	recreateErr error
 	recreated   []string // container names recreated, in order
 }
@@ -23,10 +24,17 @@ type fakeDocker struct {
 func (f *fakeDocker) ImageExists(ref string) bool { _, ok := f.images[ref]; return ok }
 func (f *fakeDocker) ImageID(ref string) string   { return f.images[ref] }
 
-func (f *fakeDocker) PullAndRetag(repo, ver, _ string) error {
-	id := "sha-" + ver
-	f.images[repo+":"+ver] = id
-	f.images[repo+":auto"] = id
+func (f *fakeDocker) Pull(repo, ver, _ string) error {
+	f.pulled = append(f.pulled, repo)
+	if err := f.pullErr[repo]; err != nil {
+		return err
+	}
+	f.images[repo+":"+ver] = "sha-" + ver
+	return nil
+}
+
+func (f *fakeDocker) Retag(repo, ver string) error {
+	f.images[repo+":auto"] = f.images[repo+":"+ver]
 	return nil
 }
 
@@ -73,6 +81,12 @@ func TestTwoValidatorsOnOneHost_SecondNotSkipped(t *testing.T) {
 		}
 	}
 
+	if err := e.Prepare([]rollout.Workload{first, second}, target); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if len(f.pulled) != 1 {
+		t.Fatalf("a repo shared by two containers must be pulled once, got %v", f.pulled)
+	}
 	if _, err := e.Apply(first, target); err != nil {
 		t.Fatalf("apply first: %v", err)
 	}
@@ -177,6 +191,32 @@ func TestNeedsUpdate_AlreadyAtTargetIsNoop(t *testing.T) {
 	}
 }
 
+// A failed pull must leave every :auto tag untouched, including repos pulled before it.
+func TestPrepare_FailedPullRetagsNothing(t *testing.T) {
+	const (
+		participant = "ghcr.io/foo/canton-participant"
+		validator   = "ghcr.io/foo/validator-app"
+	)
+	f := &fakeDocker{
+		images:  map[string]string{participant + ":auto": "sha-old", validator + ":auto": "sha-old"},
+		pullErr: map[string]error{validator: errors.New("registry unavailable")},
+	}
+	e := &Engine{client: f, verifiedAt: map[string]verified{}}
+	mk := func(name, repo string) rollout.Workload {
+		return rollout.Workload{Name: name, Handle: dockerx.Container{Name: name, Image: repo + ":auto"}}
+	}
+	ws := []rollout.Workload{mk("participant", participant), mk("validator", validator)}
+
+	if err := e.Prepare(ws, rollout.Target{Version: "0.11.0"}); err == nil {
+		t.Fatal("want an error when a pull fails")
+	}
+	for _, repo := range []string{participant, validator} {
+		if got := f.images[repo+":auto"]; got != "sha-old" {
+			t.Fatalf("%s:auto moved to %s after a failed prepare", repo, got)
+		}
+	}
+}
+
 func TestNeedsUpdate_CacheRequiresRunningTargetImage(t *testing.T) {
 	const (
 		repo    = "ghcr.io/foo/canton-participant"
@@ -193,6 +233,9 @@ func TestNeedsUpdate_CacheRequiresRunningTargetImage(t *testing.T) {
 		f := &fakeDocker{images: map[string]string{repo + ":auto": oldID}, recreateErr: errors.New("create failed")}
 		e := &Engine{client: f, verifiedAt: map[string]verified{}}
 		w := mk(oldID)
+		if err := e.Prepare([]rollout.Workload{w}, target); err != nil {
+			t.Fatalf("prepare: %v", err)
+		}
 		if _, err := e.Apply(w, target); err == nil {
 			t.Fatal("want the recreate error")
 		}
@@ -205,7 +248,11 @@ func TestNeedsUpdate_CacheRequiresRunningTargetImage(t *testing.T) {
 	t.Run("manual rollback", func(t *testing.T) {
 		f := &fakeDocker{images: map[string]string{repo + ":auto": oldID}}
 		e := &Engine{client: f, verifiedAt: map[string]verified{}}
-		if _, err := e.Apply(mk(oldID), target); err != nil {
+		w := mk(oldID)
+		if err := e.Prepare([]rollout.Workload{w}, target); err != nil {
+			t.Fatalf("prepare: %v", err)
+		}
+		if _, err := e.Apply(w, target); err != nil {
 			t.Fatalf("apply: %v", err)
 		}
 		delete(f.images, repo+":"+version)

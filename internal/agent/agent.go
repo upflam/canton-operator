@@ -365,6 +365,14 @@ func updateGroupOnce(ctx context.Context, cfg *Config, n *notify.Notifier, e rol
 		return nil
 	}
 
+	if err := e.Prepare(pending, target); err != nil {
+		slog.Warn(fmt.Sprintf("%s: prepare %s failed", g.Name, res.Version), slog.Any("err", err))
+		if state.due("prepare:" + g.Name + ":" + res.Version) {
+			n.Alert("*%s* update to %s not started — pulling or tagging images failed: %v\n\nNo container was touched; retrying next cycle.", g.Name, res.Version, err)
+		}
+		return nil
+	}
+
 	var applied []rollout.Workload
 	var failed []string
 	var notAttempted []rollout.Workload
@@ -577,6 +585,10 @@ func ApplyForced(ctx context.Context, cfg *Config, e rollout.Engine, version str
 			n.Alert("Approval for %s not applied to *%s* — not healthy:\n  • %s\n\nFix these first, then approve again.", version, g.Name, strings.Join(sick, "\n  • "))
 			failures++
 			continue
+		}
+		if err := e.Prepare(pending, target); err != nil {
+			n.Alert("*%s* update to %s not started — pulling or tagging images failed: %v\n\nNo container was touched.", g.Name, version, err)
+			return fmt.Errorf("%s: prepare %s: %w", g.Name, version, err)
 		}
 		var groupApplied []rollout.Workload
 		groupFailed := false
